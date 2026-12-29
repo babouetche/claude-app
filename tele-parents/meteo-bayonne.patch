@@ -1,0 +1,222 @@
+diff --git a/launcher/app/src/main/AndroidManifest.xml b/launcher/app/src/main/AndroidManifest.xml
+index 0e7f1e2..d3d638e 100644
+--- a/launcher/app/src/main/AndroidManifest.xml
++++ b/launcher/app/src/main/AndroidManifest.xml
+@@ -7,6 +7,8 @@
+     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+ 
++    <!-- Local change: the weather line (LocalWeather). -->
++    <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <!-- Needed since Android 10 to read the Wi-Fi network name for the network pill. Never requested at
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/LocalWeather.java b/launcher/app/src/main/java/com/gathin/tvhome/LocalWeather.java
+new file mode 100644
+index 0000000..87c604b
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/LocalWeather.java
+@@ -0,0 +1,112 @@
++package com.gathin.tvhome;
++
++import android.os.Handler;
++import android.os.Looper;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++
++/**
++ * One line of weather for Bayonne, shown where the greeting was. Data: Open-Meteo.com (CC BY 4.0), no key and no
++ * account. Asked only while Home is on screen, at most every 30 minutes (every minute after a failure).
++ */
++final class LocalWeather {
++    private static final String CITY = "Bayonne";
++    private static final String URL_NOW = "https://api.open-meteo.com/v1/forecast?latitude=43.493&longitude=-1.475"
++            + "&current=temperature_2m,weather_code,is_day&timezone=Europe%2FParis";
++    private static final long FRESH_MS = 30 * 60_000L;
++    private static final long RETRY_MS = 55_000L;
++    /** Past this age an old reading is misleading: only the city name is shown. */
++    private static final long STALE_MS = 3 * 60 * 60_000L;
++    private static final int TIMEOUT_MS = 10_000;
++
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final Runnable onChange;
++    private String text = "";
++    private long readAt = -1;
++    private long triedAt = -1;
++    private boolean loading;
++
++    LocalWeather(Runnable onChange) {
++        this.onChange = onChange;
++    }
++
++    /** The line to show now; {@code now} is SystemClock.elapsedRealtime(). Main thread only. */
++    String line(long now) {
++        return readAt < 0 || now - readAt > STALE_MS ? CITY : text;
++    }
++
++    /** Starts a request when the reading is old enough. Main thread only. */
++    void refresh(long now) {
++        if (loading || !due(now, readAt, triedAt)) return;
++        loading = true;
++        triedAt = now;
++        new Thread(() -> {
++            String result = null;
++            try {
++                result = parse(get());
++            } catch (IOException | JSONException | RuntimeException e) {
++                // No network yet, or an answer that cannot be read: keep the last line and try again later.
++            }
++            String line = result;
++            main.post(() -> {
++                loading = false;
++                if (line == null) return;
++                text = line;
++                readAt = now;
++                onChange.run();
++            });
++        }, "weather").start();
++    }
++
++    static boolean due(long now, long readAt, long triedAt) {
++        if (triedAt >= 0 && now - triedAt < RETRY_MS) return false;
++        return readAt < 0 || now - readAt >= FRESH_MS;
++    }
++
++    private static String parse(String body) throws JSONException {
++        JSONObject current = new JSONObject(body).getJSONObject("current");
++        return format(current.getDouble("temperature_2m"), current.getInt("weather_code"),
++                current.optInt("is_day", 1) == 1);
++    }
++
++    static String format(double celsius, int code, boolean day) {
++        return CITY + "  " + Math.round(celsius) + "°  " + sky(code, day);
++    }
++
++    /** WMO weather codes, in French. */
++    static String sky(int code, boolean day) {
++        if (code == 0) return day ? "Ensoleillé" : "Ciel dégagé";
++        if (code == 1) return day ? "Plutôt ensoleillé" : "Plutôt dégagé";
++        if (code == 2) return "Éclaircies";
++        if (code == 3) return "Nuageux";
++        if (code == 45 || code == 48) return "Brouillard";
++        if (code >= 51 && code <= 57) return "Bruine";
++        if (code >= 61 && code <= 67) return code == 61 ? "Pluie faible" : code == 65 ? "Forte pluie" : "Pluie";
++        if (code >= 71 && code <= 77) return "Neige";
++        if (code >= 80 && code <= 82) return "Averses";
++        if (code == 85 || code == 86) return "Averses de neige";
++        return code >= 95 ? "Orage" : "Nuageux";
++    }
++
++    private static String get() throws IOException {
++        HttpURLConnection c = (HttpURLConnection) new URL(URL_NOW).openConnection();
++        c.setConnectTimeout(TIMEOUT_MS);
++        c.setReadTimeout(TIMEOUT_MS);
++        try (InputStream in = c.getInputStream()) {
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] buffer = new byte[2048];
++            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
++            return new String(out.toByteArray(), StandardCharsets.UTF_8);
++        } finally {
++            c.disconnect();
++        }
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+index 6f60d34..a9eba31 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+@@ -2823,49 +2823,17 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+         }
+     }
+ 
++    /** Local change: the weather in Bayonne takes the place of the time-of-day greeting. */
++    private final LocalWeather weather = new LocalWeather(this::updateGreeting);
++
+     private void updateGreeting() {
+-        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+-        int res;
+-        // Locale-specific day parts (app language on Android 13+).
+-        // Indonesian: Pagi 00-10, Siang 10-15, Sore 15-18, Malam 18-24.
+-        // Spain (es-ES) and Catalan: "Buenas tardes" into the evening; "Buenas noches" from 21.
+-        // Latin American Spanish (es-MX, es-AR, …) keeps the default hours: evening strings are also
+-        // «Buenas noches», and there «Buenas noches» from ~17 matches local use better than Spain's 21.
+-        Locale locale = getResources().getConfiguration().getLocales().get(0);
+-        String lang = locale.getLanguage();
+-        String country = locale.getCountry();
+-        if ("in".equals(lang) || "id".equals(lang)) {
+-            if (hour < 10) res = R.string.good_morning;
+-            else if (hour < 15) res = R.string.good_afternoon;
+-            else if (hour < 18) res = R.string.good_evening;
+-            else res = R.string.good_night;
+-        } else if (("es".equals(lang) && "ES".equals(country)) || "ca".equals(lang)) {
+-            if (hour < 6) res = R.string.good_night;
+-            else if (hour < 12) res = R.string.good_morning;
+-            else if (hour < 21) res = R.string.good_afternoon;
+-            else res = R.string.good_night;
+-        } else if ("da".equals(lang)) {
+-            // Danish day parts: "Godmorgen" until 11, then "God formiddag" to noon.
+-            if (hour < 5) res = R.string.good_night;
+-            else if (hour < 11) res = R.string.good_morning;
+-            else if (hour < 12) res = R.string.good_forenoon;
+-            else if (hour < 18) res = R.string.good_afternoon;
+-            else if (hour < 22) res = R.string.good_evening;
+-            else res = R.string.good_night;
+-        } else {
+-            if (hour < 5) res = R.string.good_night;
+-            else if (hour < 12) res = R.string.good_morning;
+-            else if (hour < 17) res = R.string.good_afternoon;
+-            else if (hour < 22) res = R.string.good_evening;
+-            else res = R.string.good_night;
+-        }
++        weather.refresh(android.os.SystemClock.elapsedRealtime());
+         String festiveGreeting = festive ? festival.greetingText(getResources()) : "";
+         if (!festiveGreeting.isEmpty()) {
+             greeting.setText(festiveGreeting);
+             greeting.setTextColor(liftTowardsWhite(festival.accentColor(), 0.25f));
+         } else {
+-            greeting.setText(greetingName.isEmpty() ? getString(res)
+-                    : getString(R.string.greeting_with_name, getString(res), greetingName));
++            greeting.setText(weather.line(android.os.SystemClock.elapsedRealtime()));
+             greeting.setTextColor(greetingColor);
+         }
+         if (shamsi) shamsiDate.setText(Shamsi.today(getResources()));
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/LocalWeatherTest.java b/launcher/app/src/test/java/com/gathin/tvhome/LocalWeatherTest.java
+new file mode 100644
+index 0000000..fac1013
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/LocalWeatherTest.java
+@@ -0,0 +1,26 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class LocalWeatherTest {
++    @Test
++    public void line() {
++        assertEquals("Bayonne  14°  Averses", LocalWeather.format(13.6, 80, true));
++        assertEquals("Bayonne  0°  Ciel dégagé", LocalWeather.format(-0.3, 0, false));
++        assertEquals("Orage", LocalWeather.sky(96, true));
++    }
++
++    @Test
++    public void refreshTiming() {
++        long min = 60_000L;
++        assertTrue(LocalWeather.due(5, -1, -1));                       // never read
++        assertFalse(LocalWeather.due(30_000, -1, 0));                  // just failed
++        assertTrue(LocalWeather.due(min, -1, 0));                      // retry after a minute
++        assertFalse(LocalWeather.due(29 * min, 0, 0));
++        assertTrue(LocalWeather.due(30 * min, 0, 0));
++    }
++}

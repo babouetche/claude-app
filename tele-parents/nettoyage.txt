@@ -1,0 +1,8 @@
+# Philips 65PUS8506/12 - carte PH1M_EA_9970A, Android TV 11, build 21029
+# Liste volontairement courte : pub, mesure d'audience et recommandations seulement.
+# Rien n'est desinstalle ; tout s'annule avec l'option Restaurer.
+org.droidtv.candeebug            # statistiques d'usage envoyees par la TV
+org.droidtv.gel                  # collecte de mesures
+org.droidtv.nettvrecommender     # rangee "Top Picks"
+org.droidtv.recommendation       # moteur de cette rangee
+com.google.android.feedback      # rapports Google
